@@ -180,7 +180,7 @@ async function loadAudio() {
 
 window.playAudio = (file) => {
     socket.emit('play', file);
-    showToast(`Playing: ${file}`);
+    showToast(`Play requested: ${file}`);
 };
 
 document.getElementById('audio-player-play').addEventListener('click', () => {

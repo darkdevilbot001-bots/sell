@@ -23,6 +23,8 @@ class BotManager {
         this.audioDir = path.join(__dirname, 'uploads');
         this.dataDir = path.join(__dirname, 'data');
         this.centralFFmpeg = null;
+        this.joinInProgress = false;
+        this.pendingPlayback = null;
 
         if (!fs.existsSync(this.audioDir)) fs.mkdirSync(this.audioDir, { recursive: true });
         if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
@@ -160,11 +162,22 @@ class BotManager {
     async joinVC(input) {
         const channelId = String(input).replace(/\D/g, '');
         if (!channelId) return;
+        if (this.joinInProgress) {
+            console.warn('[System] A voice connection batch is already in progress.');
+            return;
+        }
+
+        const trackToRestart = this.globalConfig.currentAudio
+            ? { filename: this.globalConfig.currentAudio, startTime: 0 }
+            : this.pendingPlayback;
+        if (this.globalConfig.currentAudio) this.stopAll();
+        this.pendingPlayback = trackToRestart;
+        this.joinInProgress = true;
         this.globalConfig.currentVC = channelId;
         this.saveConfig();
 
         const onlineBots = this.bots.filter(b => b.isOnline);
-        console.log(`[System] Joining ${onlineBots.length} bots to channel ${channelId}...`);
+        console.log(`[System] Joining ${onlineBots.length}/${this.bots.length} bots to channel ${channelId}...`);
 
         // Join concurrently, but subscribe only once each connection can send audio.
         const results = await Promise.allSettled(onlineBots.map(async (bot) => {
@@ -205,15 +218,15 @@ class BotManager {
                     }
                 });
 
-                await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+                await entersState(connection, VoiceConnectionStatus.Ready, 60_000);
                 const permissions = channel.permissionsFor(bot.client.user);
                 if (!permissions || !permissions.has(PermissionFlagsBits.Speak)) {
-                    console.error(`[Bot ${bot.id + 1}] Missing Speak permission in voice channel ${channel.name}.`);
+                    throw new Error(`Missing Speak permission in voice channel ${channel.name}`);
                 }
                 connection.subscribe(this.masterPlayer);
                 console.log(`[Bot ${bot.id + 1}] Voice connection ready and subscribed ✓`);
             } catch (err) {
-                if (bot.connection && bot.connection.state.status !== VoiceConnectionStatus.Ready) {
+                if (bot.connection) {
                     try { bot.connection.destroy(); } catch {}
                     bot.connection = null;
                 }
@@ -223,9 +236,21 @@ class BotManager {
         }));
 
         const joined = results.filter(r => r.status === 'fulfilled').length;
-        const failed = results.filter(r => r.status === 'rejected').length;
-        console.log(`[System] Join complete — ${joined} joined, ${failed} failed.`);
+        const failed = this.bots.length - joined;
+        this.joinInProgress = false;
+        console.log(`[System] Join complete — ${joined}/${this.bots.length} bots ready, ${failed} failed.`);
         this.broadcastStatus();
+        if (joined !== this.bots.length || this.bots.length === 0) {
+            console.error(`[Sync] Playback is waiting for all ${this.bots.length} bots. Fix failed joins and press JOIN VC again.`);
+            return;
+        }
+
+        if (this.pendingPlayback) {
+            const playback = this.pendingPlayback;
+            this.pendingPlayback = null;
+            console.log(`[Sync] All ${joined} bots are ready. Starting ${playback.filename} together.`);
+            this.playAll(playback.filename, playback.startTime);
+        }
     }
 
     async disconnectAll() {
@@ -281,6 +306,18 @@ class BotManager {
             return;
         }
 
+        const readyBots = this.bots.filter(bot =>
+            bot.isOnline && bot.connection && bot.connection.state.status === VoiceConnectionStatus.Ready
+        ).length;
+        if (this.joinInProgress || this.bots.length === 0 || readyBots !== this.bots.length ||
+            this.masterPlayer.playable.length !== this.bots.length) {
+            this.pendingPlayback = { filename: audioFileName, startTime };
+            console.log(`[Sync] Queued ${audioFileName}; waiting for all ${this.bots.length} bots (${readyBots}/${this.bots.length} ready).`);
+            this.broadcastStatus();
+            return;
+        }
+
+        this.pendingPlayback = null;
         this.globalConfig.currentAudio = audioFileName;
         this.saveConfig();
 
@@ -288,7 +325,6 @@ class BotManager {
             try { this.centralFFmpeg.kill('SIGKILL'); } catch {}
             this.centralFFmpeg = null;
         }
-        this.masterPlayer.stop(true);
 
         const args = this.getFFmpegArgs(filePath, startTime);
 
@@ -331,10 +367,7 @@ class BotManager {
         });
 
         // STEP 6: How many bots are ready to receive audio
-        const subs = this.bots.filter(b =>
-            b.connection && b.connection.state.status !== VoiceConnectionStatus.Destroyed
-        ).length;
-        console.log(`[Audio] Creating resource (OggOpus) | ${subs}/30 bots subscribed`);
+        console.log(`[Audio] Creating resource (OggOpus) | ${this.masterPlayer.playable.length}/${this.bots.length} bots subscribed`);
 
         // We stream DIRECTLY from FFmpeg stdout. No PassThrough needed for OggOpus.
         // Ogg demuxer handles the framing as long as FFmpeg flushes correctly.
@@ -351,6 +384,7 @@ class BotManager {
     }
 
     stopAll() {
+        this.pendingPlayback = null;
         this.globalConfig.currentAudio = null;
         if (this.centralFFmpeg) {
             try { this.centralFFmpeg.kill('SIGKILL'); } catch {}
