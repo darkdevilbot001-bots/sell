@@ -1,37 +1,20 @@
-========================================
-RENDER DEPLOYMENT GUIDE - TAMIL + ENGLISH
-========================================
+RENDER DEPLOYMENT
 
-Render la deploy panna follow pannunga:
+This repository runs one dashboard service with a hard limit of 15 bot tokens.
 
-1️⃣  **Branch** - Change to → `master` (main illa, master)
-2️⃣  **Language** - Change to → `Node` (Python 3 illa)
-3️⃣  **Build Command** - Change to → `npm install`
-4️⃣  **Start Command** - Change to → `node server.js`
-5️⃣  **Root Directory** - Leave EMPTY (empty blank)
+Render Web Service settings:
+  Branch: master
+  Language/runtime: Node
+  Root Directory: leave blank
+  Build Command: npm install
+  Start Command: node server.js
 
-6️⃣  **Environment Variables - These already set sari:**
+Environment variables:
+  NODE_ENV=production
+  ADMIN_PASSWORD=<set a strong private password>
+  SESSION_SECRET=<set a long random secret>
+  BOT_TOKENS=<up to 15 comma-separated bot tokens>
 
-    PORT = 3000 ✅
-    SESSION_SECRET = ✅ (already)
-    ADMIN_PASSWORD = admin123 ✅
-    BOT_TOKENS = (paste all 30 tokens comma separated)
-    AUDIO_STORAGE_PATH = ./audio-files ✅
-    MAX_AUDIO_SIZE = 50 ✅
-    NODE_ENV = production ✅
+Do not set PORT manually; Render supplies it. The application ignores bot tokens after the first 15, even if more are configured. The code limit does not guarantee that Render Free has enough CPU for all 15 bots; reduce the token list if FFmpeg playback falls below real-time or stutters.
 
-7️⃣ 🔴 IMPORTANT - BOT_TOKENS la paste pannanum:
-
-Copy paste pannunga below line in BOT_TOKENS env var:
-
-(Paste your tokens here comma separated)
-
-8️⃣ ⭐ After deployment complete, Render kudukum URL:
-   Example: https://sell.onrender.com
-   Atha copy panni vechikonga. Andha link ah naan Electron app configure panniduven.
-
-9️⃣ Same settings la 2nd Instance um create pannunga (same code, same settings)
-   Render URL 1: ______________
-   Render URL 2: ______________
-
-🔟 Rendila successful ah deploy aana aprm naan Electron Desktop App create panniduven!
+Render Free filesystems are temporary. Keep a backup of audio and re-upload tracks after a redeploy if they are missing.

@@ -15,6 +15,8 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const { PassThrough } = require('stream');
 
+const MAX_BOTS = 15;
+
 class BotManager {
     constructor(io) {
         this.io = io;
@@ -88,7 +90,7 @@ class BotManager {
     }
 
     loadTokens() {
-        const tokens = [];
+        let tokens = [];
         if (process.env.BOT_TOKENS) {
             process.env.BOT_TOKENS.split(',').forEach(t => { if (t.trim()) tokens.push(t.trim()); });
         } else {
@@ -97,7 +99,11 @@ class BotManager {
                 if (t) tokens.push(t.trim());
             }
         }
-        console.log(`[System] Loaded ${tokens.length} bot tokens`);
+        if (tokens.length > MAX_BOTS) {
+            console.warn(`[System] ${tokens.length} tokens configured; only the first ${MAX_BOTS} bots will start.`);
+            tokens = tokens.slice(0, MAX_BOTS);
+        }
+        console.log(`[System] Loaded ${tokens.length} bot tokens (maximum ${MAX_BOTS})`);
         return tokens;
     }
 
@@ -293,6 +299,8 @@ class BotManager {
         args.push(
             '-vn',
             '-c:a', 'libopus',
+            '-application', 'audio',
+            '-compression_level', '5',
             '-b:a', '96k',
             '-f', 'opus',
             '-flush_packets', '1',

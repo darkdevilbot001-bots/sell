@@ -24,6 +24,11 @@ const io = new Server(server);
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const isProduction = process.env.NODE_ENV === 'production';
+
+if (isProduction && (!process.env.ADMIN_PASSWORD || !process.env.SESSION_SECRET)) {
+    throw new Error('ADMIN_PASSWORD and SESSION_SECRET must be set in production.');
+}
 
 // Ensure data directory and users file exist
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -33,11 +38,12 @@ if (!fs.existsSync(USERS_FILE)) {
     ]));
 }
 
+app.set('trust proxy', 1);
 const sessionMiddleware = session({
-    secret: process.env.SESSION_SECRET || 'dark-empire-secret-key-2024',
+    secret: process.env.SESSION_SECRET || 'local-development-only',
     resave: false,
     saveUninitialized: false,
-    cookie: { secure: false, maxAge: 24 * 60 * 60 * 1000 }
+    cookie: { secure: isProduction, sameSite: 'lax', maxAge: 24 * 60 * 60 * 1000 }
 });
 
 app.use(sessionMiddleware);
@@ -45,6 +51,8 @@ app.use(express.json());
 app.use(fileUpload({ createParentPath: true, limits: { fileSize: 100 * 1024 * 1024 } }));
 
 io.use((socket, next) => sessionMiddleware(socket.request, {}, next));
+
+app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 // --- AUTH HELPERS ---
 const checkAuth = (req, res, next) => {
