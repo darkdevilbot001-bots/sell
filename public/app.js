@@ -8,6 +8,7 @@ let config = {};
 // Elements
 const botGrid = document.getElementById('bot-grid');
 const audioList = document.getElementById('audio-list');
+const audioPlayerSelect = document.getElementById('audio-player-select');
 const logConsole = document.getElementById('log-console');
 const cpuBar = document.getElementById('cpu-bar');
 const memBar = document.getElementById('mem-bar');
@@ -40,6 +41,9 @@ socket.on('botStatus', (data) => {
 
     const trackName = config.currentAudio || 'No Audio Playing';
     document.getElementById('current-track-name').innerText = trackName;
+    if (config.currentAudio && audioFiles.includes(config.currentAudio)) {
+        audioPlayerSelect.value = config.currentAudio;
+    }
 
     updateBotGrid();
     updateConfigUI();
@@ -139,6 +143,15 @@ async function loadAudio() {
         const res = await fetch('/api/audio');
         if (!res.ok) return;
         audioFiles = await res.json();
+        const selectedFile = audioPlayerSelect.value || config.currentAudio;
+        audioPlayerSelect.innerHTML = '<option value="">Choose audio...</option>';
+        audioFiles.forEach(file => {
+            const option = document.createElement('option');
+            option.value = file;
+            option.textContent = file;
+            audioPlayerSelect.appendChild(option);
+        });
+        if (audioFiles.includes(selectedFile)) audioPlayerSelect.value = selectedFile;
         if (!audioList) return;
         if (audioFiles.length === 0) {
             audioList.innerHTML = '<p style="color: #666; padding: 20px;">No audio files uploaded yet.</p>';
@@ -169,6 +182,14 @@ window.playAudio = (file) => {
     socket.emit('play', file);
     showToast(`Playing: ${file}`);
 };
+
+document.getElementById('audio-player-play').addEventListener('click', () => {
+    if (!audioPlayerSelect.value) {
+        showToast('Choose an audio file first');
+        return;
+    }
+    window.playAudio(audioPlayerSelect.value);
+});
 
 window.deleteAudio = async (file) => {
     if (!confirm(`Delete ${file}?`)) return;

@@ -137,10 +137,18 @@
                     <i class="fas fa-compact-disc fa-spin"></i>
                     <span id="current-track-name">No Audio Playing</span>
                 </div>
+                <div class="player-track-controls">
+                    <select id="audio-player-select" aria-label="Choose audio to play">
+                        <option value="">Choose audio...</option>
+                    </select>
+                    <button id="audio-player-play" class="btn-primary" type="button">
+                        <i class="fas fa-play"></i> PLAY AUDIO
+                    </button>
+                </div>
                 <div class="playback-btns">
-                    <button id="rewind-btn" title="Rewind 15s"><i class="fas fa-undo"></i></button>
-                    <button id="stop-all-btn" class="btn-danger" title="Stop All"><i class="fas fa-stop"></i></button>
-                    <button id="forward-btn" title="Skip 15s"><i class="fas fa-redo"></i></button>
+                    <button id="rewind-btn" type="button" title="Rewind 15s" aria-label="Rewind 15 seconds"><i class="fas fa-undo"></i></button>
+                    <button id="stop-all-btn" class="btn-danger" type="button" title="Stop All" aria-label="Stop playback"><i class="fas fa-stop"></i></button>
+                    <button id="forward-btn" type="button" title="Skip 15s" aria-label="Skip forward 15 seconds"><i class="fas fa-redo"></i></button>
                 </div>
             </div>
         </main>
