@@ -27,6 +27,7 @@ class BotManager {
         this.centralFFmpeg = null;
         this.joinInProgress = false;
         this.pendingPlayback = null;
+        this.pendingStartTimer = null;
 
         if (!fs.existsSync(this.audioDir)) fs.mkdirSync(this.audioDir, { recursive: true });
         if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
@@ -53,6 +54,7 @@ class BotManager {
                 setTimeout(() => this.playAll(this.globalConfig.currentAudio), 500);
             } else {
                 this.globalConfig.currentAudio = null;
+                this.globalConfig.currentTime = 0;
                 this.broadcastStatus();
             }
         });
@@ -231,11 +233,6 @@ class BotManager {
                 }
                 connection.subscribe(this.masterPlayer);
                 console.log(`[Bot ${bot.id + 1}] Voice connection ready and subscribed ✓`);
-                if (this.pendingPlayback) {
-                    const playback = this.pendingPlayback;
-                    this.pendingPlayback = null;
-                    this.playAll(playback.filename, playback.startTime);
-                }
             } catch (err) {
                 if (bot.connection) {
                     try { bot.connection.destroy(); } catch {}
@@ -280,12 +277,14 @@ class BotManager {
 
     getFFmpegArgs(filePath, startTime = 0) {
         const args = [
-            '-probesize', '32',
-            '-analyzeduration', '0',
+            '-probesize', '128k',
+            '-analyzeduration', '2000000',
             '-nostats',
+            '-threads', '1',
+            '-fflags', '+discardcorrupt',
         ];
         if (startTime > 0) args.push('-ss', String(startTime));
-        args.push('-i', filePath);
+        args.push('-i', filePath, '-map', '0:a:0');
 
         const filters = [];
         if (this.globalConfig.bass > 0) filters.push(`bass=g=${this.globalConfig.bass}:f=60:w=0.5`);
@@ -316,6 +315,12 @@ class BotManager {
             console.error(`[Audio] ❌ File not found: ${audioFileName}`);
             return;
         }
+        if (this.joinInProgress) {
+            this.pendingPlayback = { filename: audioFileName, startTime };
+            console.log(`[Sync] Queued ${audioFileName}; voice join batch is still completing.`);
+            this.broadcastStatus();
+            return;
+        }
 
         const readyBots = this.masterPlayer.playable.length;
         if (readyBots === 0) {
@@ -326,7 +331,12 @@ class BotManager {
         }
 
         this.pendingPlayback = null;
+        if (this.pendingStartTimer) {
+            clearTimeout(this.pendingStartTimer);
+            this.pendingStartTimer = null;
+        }
         this.globalConfig.currentAudio = audioFileName;
+        this.globalConfig.currentTime = startTime;
         this.saveConfig();
 
         if (this.centralFFmpeg) {
@@ -365,15 +375,14 @@ class BotManager {
 
         // STEP 5: Track how many bytes FFmpeg outputs
         let firstChunk = true;
-        let totalBytes = 0;
+        let playbackTimer = null;
+        const bufferedOutput = new PassThrough({ highWaterMark: 64 * 1024 });
         this.centralFFmpeg.stdout.on('data', (chunk) => {
-            totalBytes += chunk.length;
             if (firstChunk) {
                 firstChunk = false;
                 console.log(`[FFmpeg] ✅ First OggOpus chunk: ${chunk.length} bytes`);
             }
         });
-        const bufferedOutput = new PassThrough({ highWaterMark: 512 * 1024 });
         this.centralFFmpeg.stdout.pipe(bufferedOutput);
 
         // STEP 6: How many bots are ready to receive audio
@@ -384,15 +393,27 @@ class BotManager {
             inlineVolume: false
         });
 
-        // STEP 7: Call play and report
-        this.masterPlayer.play(resource);
-        console.log(`[Audio] ✅ player.play() called for: ${audioFileName}`);
-        console.log(`[Audio] Watch for: [Player] 🔄 idle → buffering → playing`);
-        this.broadcastStatus();
+        // Prebuffer enough Opus data to absorb small Render CPU spikes, then
+        // deliver the same packet stream to every subscribed voice connection.
+        const startPlayback = () => {
+            this.pendingStartTimer = null;
+            if (playbackTimer) clearTimeout(playbackTimer);
+            if (this.masterPlayer.playable.length === 0) return;
+            this.masterPlayer.play(resource);
+            console.log(`[Audio] ✅ player.play() called for: ${audioFileName}`);
+            console.log(`[Sync] All ${this.masterPlayer.playable.length} ready bots receive the same stream.`);
+            this.broadcastStatus();
+        };
+        playbackTimer = setTimeout(startPlayback, 750);
+        this.pendingStartTimer = playbackTimer;
     }
 
     stopAll() {
         this.pendingPlayback = null;
+        if (this.pendingStartTimer) {
+            clearTimeout(this.pendingStartTimer);
+            this.pendingStartTimer = null;
+        }
         this.globalConfig.currentAudio = null;
         if (this.centralFFmpeg) {
             try { this.centralFFmpeg.kill('SIGKILL'); } catch {}
