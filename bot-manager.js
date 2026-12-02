@@ -225,6 +225,11 @@ class BotManager {
                 }
                 connection.subscribe(this.masterPlayer);
                 console.log(`[Bot ${bot.id + 1}] Voice connection ready and subscribed ✓`);
+                if (this.pendingPlayback) {
+                    const playback = this.pendingPlayback;
+                    this.pendingPlayback = null;
+                    this.playAll(playback.filename, playback.startTime);
+                }
             } catch (err) {
                 if (bot.connection) {
                     try { bot.connection.destroy(); } catch {}
@@ -240,17 +245,18 @@ class BotManager {
         this.joinInProgress = false;
         console.log(`[System] Join complete — ${joined}/${this.bots.length} bots ready, ${failed} failed.`);
         this.broadcastStatus();
-        if (joined !== this.bots.length || this.bots.length === 0) {
-            console.error(`[Sync] Playback is waiting for all ${this.bots.length} bots. Fix failed joins and press JOIN VC again.`);
+        if (joined === 0) {
+            console.error('[Audio] No bots joined the voice channel. Playback is waiting for at least one bot.');
             return;
         }
 
         if (this.pendingPlayback) {
             const playback = this.pendingPlayback;
             this.pendingPlayback = null;
-            console.log(`[Sync] All ${joined} bots are ready. Starting ${playback.filename} together.`);
+            console.log(`[Sync] Starting ${playback.filename} with ${joined} joined bots.`);
             this.playAll(playback.filename, playback.startTime);
         }
+        if (failed > 0) console.warn(`[Audio] Playback will use the ${joined} bots that joined successfully.`);
     }
 
     async disconnectAll() {
@@ -306,13 +312,10 @@ class BotManager {
             return;
         }
 
-        const readyBots = this.bots.filter(bot =>
-            bot.isOnline && bot.connection && bot.connection.state.status === VoiceConnectionStatus.Ready
-        ).length;
-        if (this.joinInProgress || this.bots.length === 0 || readyBots !== this.bots.length ||
-            this.masterPlayer.playable.length !== this.bots.length) {
+        const readyBots = this.masterPlayer.playable.length;
+        if (readyBots === 0) {
             this.pendingPlayback = { filename: audioFileName, startTime };
-            console.log(`[Sync] Queued ${audioFileName}; waiting for all ${this.bots.length} bots (${readyBots}/${this.bots.length} ready).`);
+            console.log(`[Sync] Queued ${audioFileName}; waiting for a bot to join the voice channel.`);
             this.broadcastStatus();
             return;
         }
