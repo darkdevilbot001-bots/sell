@@ -1,4 +1,4 @@
-const { Client, GatewayIntentBits, Events } = require('discord.js');
+const { Client, GatewayIntentBits, Events, PermissionFlagsBits } = require('discord.js');
 // PassThrough is required for audio buffering
 const {
     joinVoiceChannel,
@@ -36,9 +36,9 @@ class BotManager {
             currentVC: null,
         };
 
-        // noSubscriberAction: Play → keeps playing even while bots are still connecting
+        // Keep the source paused until a ready voice connection can receive it.
         this.masterPlayer = createAudioPlayer({
-            behaviors: { noSubscriberAction: NoSubscriberBehavior.Play }
+            behaviors: { noSubscriber: NoSubscriberBehavior.Pause }
         });
 
         // ── PLAYER STATE LOGGING ─────────────────────────────────────────────
@@ -58,12 +58,11 @@ class BotManager {
         });
 
         this.masterPlayer.on(AudioPlayerStatus.Playing, () => {
-            const subs = this.bots.filter(b => b.connection && b.connection.state.status !== VoiceConnectionStatus.Destroyed).length;
-            console.log(`[Player] ▶ State → PLAYING | Active connections: ${subs}/30`);
+            console.log(`[Player] ▶ State → PLAYING | Ready voice connections: ${this.masterPlayer.playable.length}/${this.bots.length}`);
         });
 
         this.masterPlayer.on(AudioPlayerStatus.AutoPaused, () => {
-            console.log('[Player] ⚠ State → AUTO-PAUSED (no active subscribers! Bots may not be connected)');
+            console.log('[Player] ⚠ State → AUTO-PAUSED (waiting for a ready voice connection)');
         });
 
         this.masterPlayer.on(AudioPlayerStatus.Paused, () => {
@@ -150,7 +149,7 @@ class BotManager {
                 id: b.id,
                 tag: b.tag || `Bot ${b.id + 1}`,
                 isOnline: b.isOnline,
-                isJoined: !!b.connection && b.connection.state.status !== VoiceConnectionStatus.Destroyed,
+                isJoined: !!b.connection && b.connection.state.status === VoiceConnectionStatus.Ready,
                 status: this.masterPlayer.state.status
             })),
             config: this.globalConfig,
@@ -167,9 +166,7 @@ class BotManager {
         const onlineBots = this.bots.filter(b => b.isOnline);
         console.log(`[System] Joining ${onlineBots.length} bots to channel ${channelId}...`);
 
-        // ALL bots join simultaneously — no batching, no waiting for Ready.
-        // @discordjs/voice queues subscriptions internally; audio starts as soon
-        // as each connection transitions to Ready on its own.
+        // Join concurrently, but subscribe only once each connection can send audio.
         const results = await Promise.allSettled(onlineBots.map(async (bot) => {
             try {
                 const channel = await bot.client.channels.fetch(channelId);
@@ -183,36 +180,43 @@ class BotManager {
                 // group: bot.client.user.id is REQUIRED.
                 // Without it, all bots share one connection slot (keyed by guildId)
                 // and overwrite each other → only the last bot stays connected.
-                bot.connection = joinVoiceChannel({
+                const connection = joinVoiceChannel({
                     channelId: channel.id,
                     guildId: channel.guild.id,
                     adapterCreator: channel.guild.voiceAdapterCreator,
                     selfDeaf: true,
                     group: bot.client.user.id
                 });
-
-                // Subscribe IMMEDIATELY — no need to wait for Ready.
-                // The subscription is queued and activates once the connection is ready.
-                bot.connection.subscribe(this.masterPlayer);
+                bot.connection = connection;
 
                 // Auto-reconnect on disconnect
-                bot.connection.on(VoiceConnectionStatus.Disconnected, async () => {
+                connection.on(VoiceConnectionStatus.Disconnected, async () => {
                     try {
                         await Promise.race([
-                            entersState(bot.connection, VoiceConnectionStatus.Signalling, 5_000),
-                            entersState(bot.connection, VoiceConnectionStatus.Connecting, 5_000),
+                            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+                            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
                         ]);
                     } catch {
-                        if (bot.connection) {
-                            try { bot.connection.destroy(); } catch {}
+                        if (bot.connection === connection) {
+                            try { connection.destroy(); } catch {}
                             bot.connection = null;
                             this.broadcastStatus();
                         }
                     }
                 });
 
-                console.log(`[Bot ${bot.id + 1}] Joined VC ✓`);
+                await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+                const permissions = channel.permissionsFor(bot.client.user);
+                if (!permissions || !permissions.has(PermissionFlagsBits.Speak)) {
+                    console.error(`[Bot ${bot.id + 1}] Missing Speak permission in voice channel ${channel.name}.`);
+                }
+                connection.subscribe(this.masterPlayer);
+                console.log(`[Bot ${bot.id + 1}] Voice connection ready and subscribed ✓`);
             } catch (err) {
+                if (bot.connection && bot.connection.state.status !== VoiceConnectionStatus.Ready) {
+                    try { bot.connection.destroy(); } catch {}
+                    bot.connection = null;
+                }
                 console.error(`[Bot ${bot.id + 1}] Failed: ${err.message}`);
                 throw err;
             }
