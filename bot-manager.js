@@ -16,6 +16,8 @@ const fs = require('fs');
 const { PassThrough } = require('stream');
 
 const MAX_BOTS = 15;
+const PREBUFFER_BYTES = 24 * 1024;
+const PREBUFFER_TIMEOUT_MS = 10000;
 
 class BotManager {
     constructor(io) {
@@ -28,6 +30,7 @@ class BotManager {
         this.joinInProgress = false;
         this.pendingPlayback = null;
         this.pendingStartTimer = null;
+        this.activePlayback = null;
 
         if (!fs.existsSync(this.audioDir)) fs.mkdirSync(this.audioDir, { recursive: true });
         if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
@@ -49,6 +52,25 @@ class BotManager {
         // ── PLAYER STATE LOGGING ─────────────────────────────────────────────
         this.masterPlayer.on(AudioPlayerStatus.Idle, () => {
             console.log('[Player] ⏹ State → IDLE');
+            if (this.activePlayback) {
+                if (this.centralFFmpeg &&
+                    !this.centralFFmpeg.stdout.readableEnded &&
+                    this.centralFFmpeg.exitCode === null &&
+                    this.centralFFmpeg.signalCode === null) {
+                    console.error('[Audio] Player ended while FFmpeg was still running; stopping the orphan encoder.');
+                    this.centralFFmpeg.kill();
+                    this.centralFFmpeg = null;
+                }
+                const elapsed = this.activePlayback.startedAt
+                    ? `${((Date.now() - this.activePlayback.startedAt) / 1000).toFixed(1)}s`
+                    : 'before playback started';
+                console.warn(
+                    `[Audio] Stream ended for ${this.activePlayback.filename} after ${elapsed}; ` +
+                    `FFmpeg media time=${this.activePlayback.outTime || 'unknown'}, ` +
+                    `speed=${this.activePlayback.speed || 'unknown'}.`
+                );
+                this.activePlayback = null;
+            }
             if (this.globalConfig.loop && this.globalConfig.currentAudio) {
                 console.log('[Player] 🔁 Loop enabled, restarting...');
                 setTimeout(() => this.playAll(this.globalConfig.currentAudio), 500);
@@ -78,6 +100,8 @@ class BotManager {
         this.masterPlayer.on('error', (err) => {
             console.error(`[Player] ❌ ERROR: ${err.message}`);
             console.error(`[Player] ❌ Resource: ${err.resource?.metadata ?? 'unknown'}`);
+            if (this.centralFFmpeg && !this.centralFFmpeg.killed) this.centralFFmpeg.kill();
+            this.activePlayback = null;
             this.globalConfig.currentAudio = null;
             this.broadcastStatus();
         });
@@ -299,11 +323,13 @@ class BotManager {
             '-vn',
             '-c:a', 'libopus',
             '-application', 'audio',
-            '-compression_level', '5',
-            '-b:a', '96k',
+            '-compression_level', '3',
+            '-b:a', '80k',
             '-f', 'opus',
             '-flush_packets', '1',
             '-page_duration', '20000',
+            '-stats_period', '5',
+            '-progress', 'pipe:2',
             'pipe:1'
         );
         return args;
@@ -335,14 +361,21 @@ class BotManager {
             clearTimeout(this.pendingStartTimer);
             this.pendingStartTimer = null;
         }
-        this.globalConfig.currentAudio = audioFileName;
-        this.globalConfig.currentTime = startTime;
-        this.saveConfig();
-
         if (this.centralFFmpeg) {
-            try { this.centralFFmpeg.kill('SIGKILL'); } catch {}
+            try { this.centralFFmpeg.kill(); } catch {}
             this.centralFFmpeg = null;
         }
+        this.activePlayback = null;
+        this.masterPlayer.stop(true);
+        this.globalConfig.currentAudio = audioFileName;
+        this.globalConfig.currentTime = startTime;
+        this.activePlayback = {
+            filename: audioFileName,
+            startedAt: null,
+            outTime: null,
+            speed: null
+        };
+        this.saveConfig();
 
         const args = this.getFFmpegArgs(filePath, startTime);
 
@@ -354,58 +387,134 @@ class BotManager {
 
         // STEP 1: Print exact FFmpeg command so we can verify it
         console.log(`[FFmpeg] CMD: ${ffmpegCmd} ${args.join(' ')}`);
-        this.centralFFmpeg = spawn(ffmpegCmd, args);
+        const ffmpegProcess = spawn(ffmpegCmd, args);
+        this.centralFFmpeg = ffmpegProcess;
 
         // STEP 2: Detect spawn failure
-        this.centralFFmpeg.on('error', (err) => {
+        ffmpegProcess.on('error', (err) => {
             console.error(`[FFmpeg] ❌ Spawn error: ${err.message}`);
+            if (this.centralFFmpeg === ffmpegProcess) this.centralFFmpeg = null;
+            if (this.activePlayback && this.activePlayback.filename === audioFileName) {
+                this.activePlayback = null;
+                this.globalConfig.currentAudio = null;
+                this.broadcastStatus();
+            }
         });
 
         // STEP 3: Stream stderr LIVE line-by-line (codec errors, file issues, etc.)
-        this.centralFFmpeg.stderr.on('data', (chunk) => {
-            chunk.toString().split('\n').forEach(line => {
-                if (line.trim()) console.log(`[FFmpeg] ${line.trim()}`);
-            });
+        let stderrBuffer = '';
+        ffmpegProcess.stderr.on('data', chunk => {
+            stderrBuffer += chunk.toString();
+            const lines = stderrBuffer.split(/\r?\n/);
+            stderrBuffer = lines.pop() || '';
+            for (const line of lines) {
+                if (!line.trim()) continue;
+                const progress = line.match(/^(out_time|out_time_ms|out_time_us|speed)=(.*)$/);
+                if (progress && this.activePlayback && this.activePlayback.filename === audioFileName) {
+                    if (progress[1] === 'speed') this.activePlayback.speed = progress[2];
+                    else if (progress[1] === 'out_time') this.activePlayback.outTime = progress[2];
+                } else {
+                    console.log(`[FFmpeg] ${line.trim()}`);
+                }
+            }
         });
 
         // STEP 4: Exit code
-        this.centralFFmpeg.on('close', (code, signal) => {
+        ffmpegProcess.on('close', (code, signal) => {
+            if (stderrBuffer.trim()) console.log(`[FFmpeg] ${stderrBuffer.trim()}`);
             console.log(`[FFmpeg] Closed — code=${code} signal=${signal}`);
-        });
-
-        // STEP 5: Track how many bytes FFmpeg outputs
-        let firstChunk = true;
-        let playbackTimer = null;
-        const bufferedOutput = new PassThrough({ highWaterMark: 64 * 1024 });
-        this.centralFFmpeg.stdout.on('data', (chunk) => {
-            if (firstChunk) {
-                firstChunk = false;
-                console.log(`[FFmpeg] ✅ First OggOpus chunk: ${chunk.length} bytes`);
+            if (this.centralFFmpeg === ffmpegProcess) this.centralFFmpeg = null;
+            if (code !== 0 && this.activePlayback && this.activePlayback.filename === audioFileName) {
+                console.error(`[FFmpeg] Encoder stopped unexpectedly while playing ${audioFileName}.`);
             }
         });
-        this.centralFFmpeg.stdout.pipe(bufferedOutput);
 
-        // STEP 6: How many bots are ready to receive audio
-        console.log(`[Audio] Creating resource (OggOpus) | ${this.masterPlayer.playable.length}/${this.bots.length} bots subscribed`);
-
+        let firstChunk = true;
+        let outputBytes = 0;
+        let playbackStarted = false;
+        let prebufferTimer = null;
+        const bufferedOutput = new PassThrough({ highWaterMark: 512 * 1024 });
         const resource = createAudioResource(bufferedOutput, {
             inputType: StreamType.OggOpus,
-            inlineVolume: false
+            inlineVolume: false,
+            metadata: { filename: audioFileName }
         });
 
-        // Prebuffer enough Opus data to absorb small Render CPU spikes, then
-        // deliver the same packet stream to every subscribed voice connection.
-        const startPlayback = () => {
+        const startPlayback = reason => {
+            if (playbackStarted) return;
+            playbackStarted = true;
+            if (prebufferTimer) clearTimeout(prebufferTimer);
             this.pendingStartTimer = null;
-            if (playbackTimer) clearTimeout(playbackTimer);
-            if (this.masterPlayer.playable.length === 0) return;
+            if (this.masterPlayer.playable.length === 0) {
+                this.activePlayback = null;
+                this.globalConfig.currentAudio = null;
+                this.globalConfig.currentTime = 0;
+                bufferedOutput.destroy();
+                if (this.centralFFmpeg === ffmpegProcess) {
+                    ffmpegProcess.kill();
+                    this.centralFFmpeg = null;
+                }
+                this.broadcastStatus();
+                return;
+            }
+            if (this.activePlayback && this.activePlayback.filename === audioFileName) {
+                this.activePlayback.startedAt = Date.now();
+            }
+            console.log(`[Sync] Starting with ${outputBytes} bytes prebuffered (${reason}).`);
             this.masterPlayer.play(resource);
             console.log(`[Audio] ✅ player.play() called for: ${audioFileName}`);
             console.log(`[Sync] All ${this.masterPlayer.playable.length} ready bots receive the same stream.`);
             this.broadcastStatus();
         };
-        playbackTimer = setTimeout(startPlayback, 750);
-        this.pendingStartTimer = playbackTimer;
+
+        ffmpegProcess.stdout.on('data', chunk => {
+            outputBytes += chunk.length;
+            if (firstChunk) {
+                firstChunk = false;
+                console.log(`[FFmpeg] ✅ First OggOpus chunk: ${chunk.length} bytes`);
+            }
+            if (!playbackStarted && outputBytes >= PREBUFFER_BYTES) {
+                setImmediate(() => startPlayback('prebuffer target reached'));
+            }
+        });
+        ffmpegProcess.stdout.pipe(bufferedOutput);
+        ffmpegProcess.stdout.once('end', () => {
+            console.log(`[FFmpeg] Audio output ended after ${outputBytes} bytes.`);
+            if (!playbackStarted && outputBytes > 0) startPlayback('short stream ended');
+        });
+        ffmpegProcess.stdout.once('error', err => {
+            console.error(`[FFmpeg] Audio output stream error: ${err.message}`);
+            if (!playbackStarted) {
+                if (prebufferTimer) clearTimeout(prebufferTimer);
+                this.pendingStartTimer = null;
+                this.activePlayback = null;
+                if (this.centralFFmpeg === ffmpegProcess) {
+                    ffmpegProcess.kill();
+                    this.centralFFmpeg = null;
+                }
+                this.globalConfig.currentAudio = null;
+                this.broadcastStatus();
+            }
+        });
+
+        console.log(`[Audio] Creating resource (OggOpus) | ${this.masterPlayer.playable.length}/${this.bots.length} bots subscribed`);
+        prebufferTimer = setTimeout(() => {
+            if (playbackStarted) return;
+            const message = outputBytes === 0
+                ? `FFmpeg produced no audio data for ${audioFileName} within ${PREBUFFER_TIMEOUT_MS / 1000}s.`
+                : `Only ${outputBytes} bytes arrived before the ${PREBUFFER_TIMEOUT_MS / 1000}s prebuffer timeout for ${audioFileName}.`;
+            console.error(`[Audio] ${message}`);
+            this.pendingStartTimer = null;
+            this.activePlayback = null;
+            bufferedOutput.destroy();
+            if (this.centralFFmpeg === ffmpegProcess) {
+                ffmpegProcess.kill();
+                this.centralFFmpeg = null;
+            }
+            this.masterPlayer.stop(true);
+            this.broadcastStatus();
+        }, PREBUFFER_TIMEOUT_MS);
+        this.pendingStartTimer = prebufferTimer;
     }
 
     stopAll() {
@@ -414,6 +523,7 @@ class BotManager {
             clearTimeout(this.pendingStartTimer);
             this.pendingStartTimer = null;
         }
+        this.activePlayback = null;
         this.globalConfig.currentAudio = null;
         if (this.centralFFmpeg) {
             try { this.centralFFmpeg.kill('SIGKILL'); } catch {}
