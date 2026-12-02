@@ -274,12 +274,9 @@ class BotManager {
 
     getFFmpegArgs(filePath, startTime = 0) {
         const args = [
-            // Paces FFmpeg to read at exactly 1x real-time speed.
-            // This prevents FFmpeg from rushing through the file, closing early,
-            // and causing the audio to abruptly stop before it's done.
-            '-re',
             '-probesize', '32',
             '-analyzeduration', '0',
+            '-nostats',
         ];
         if (startTime > 0) args.push('-ss', String(startTime));
         args.push('-i', filePath);
@@ -368,13 +365,13 @@ class BotManager {
                 console.log(`[FFmpeg] ✅ First OggOpus chunk: ${chunk.length} bytes`);
             }
         });
+        const bufferedOutput = new PassThrough({ highWaterMark: 512 * 1024 });
+        this.centralFFmpeg.stdout.pipe(bufferedOutput);
 
         // STEP 6: How many bots are ready to receive audio
         console.log(`[Audio] Creating resource (OggOpus) | ${this.masterPlayer.playable.length}/${this.bots.length} bots subscribed`);
 
-        // We stream DIRECTLY from FFmpeg stdout. No PassThrough needed for OggOpus.
-        // Ogg demuxer handles the framing as long as FFmpeg flushes correctly.
-        const resource = createAudioResource(this.centralFFmpeg.stdout, {
+        const resource = createAudioResource(bufferedOutput, {
             inputType: StreamType.OggOpus,
             inlineVolume: false
         });
